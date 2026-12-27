@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Push Duel sinov 2</title>
+<style>
+body{margin:0;background:#111;color:#fff;font-family:system-ui,sans-serif;text-align:center}
+#stage{position:relative;max-width:640px;margin:auto}
+video,canvas{width:100%;display:block}
+canvas{position:absolute;inset:0;height:100%}
+.mirror{transform:scaleX(-1)}
+#stats{display:flex;justify-content:space-around;font-size:56px;font-weight:700;padding:8px}
+#msg{font-size:20px;padding:8px 16px;min-height:52px}
+button{font-size:18px;padding:14px 20px;margin:6px;border:0;border-radius:12px;background:#22c55e;color:#000}
+button:disabled{opacity:.5}
+</style>
+</head>
+<body>
+<div id="stats"><div id="count">0</div><div id="time">60</div></div>
+<small>2-versiya</small>
+<div id="msg">Telefonni yon tomoningizga, pastroqqa qo'ying. Butun tanangiz ko'rinsin.</div>
+<button id="start">Boshlash</button>
+<button id="flip">Kamerani almashtirish</button>
+<div id="stage"><video id="video" playsinline muted></video><canvas id="canvas"></canvas></div>
+<script type="module">
+const BASE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+let landmarker, stream, facing = "user", phase = "idle", until = 0, lastTime = -1;
+
+//LOGIC
+function angle(a, b, c) {
+  let d = Math.abs(Math.atan2(c.y-b.y, c.x-b.x) - Math.atan2(a.y-b.y, a.x-b.x)) * 180 / Math.PI;
+  return d > 180 ? 360 - d : d;
+}
+function newCounter() { return { count: 0, ready: false, down: false, bad: 0 }; }
+// p: {shoulder, elbow, wrist, hip, knee} piksel koordinatalarida
+function update(s, p) {
+  const horizontal = Math.abs(p.hip.x - p.shoulder.x) > Math.abs(p.hip.y - p.shoulder.y);
+  if (!horizontal) { s.ready = s.down = false; s.bad = 0; return "Push-up holatiga o'ting"; }
+  if (p.knee && angle(p.shoulder, p.hip, p.knee) < 150) {
+    if (++s.bad >= 5) s.ready = s.down = false;   // bir-ikki kadr xatosi hisobga olinmaydi
+    return "Belni to'g'ri tuting";
+  }
+  s.bad = 0;
+  const arms = p.sides || [p];   // ikkala qo'l ko'rinsa, o'rtachasi olinadi
+  const elbow = arms.reduce((sum, a) => sum + angle(a.shoulder, a.elbow, a.wrist), 0) / arms.length;
+  if (elbow > 155) {
+    if (s.down) s.count++;
+    s.ready = true; s.down = false;
+    return "Pastga tushing";
+  }
+  if (elbow < 95 && s.ready) s.down = true;
+  return s.down ? "Yuqoriga!" : s.ready ? "Pastroq tushing" : "Qo'lni to'liq to'g'rilang";
+}
+//END
+let counter = newCounter();
+
+function pick(lm) {
+  const pt = i => ({ x: lm[i].x * canvas.width, y: lm[i].y * canvas.height });
+  const seen = i => lm[i].visibility ?? 0;
+  const sides = [[11,13,15,23,25],[12,14,16,24,26]]
+    .map(([s,e,w,hp,k]) => ({ score: Math.min(seen(s), seen(e), seen(w), seen(hp)), s, e, w, hp, k }))
+    .filter(v => v.score >= 0.3)
+    .sort((a, b) => b.score - a.score)
+    .map(v => ({ shoulder: pt(v.s), elbow: pt(v.e), wrist: pt(v.w), hip: pt(v.hp), knee: seen(v.k) >= 0.3 ? pt(v.k) : null }));
+  if (!sides.length) return null;
+  return { ...sides[0], sides };
+}
+
+function draw(p) {
+  ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 6; ctx.beginPath();
+  for (const side of p.sides)
+    for (const [a, b] of [["wrist","elbow"],["elbow","shoulder"],["shoulder","hip"],["hip","knee"]]) {
+      if (!side[a] || !side[b]) continue;
+      ctx.moveTo(side[a].x, side[a].y); ctx.lineTo(side[b].x, side[b].y);
+    }
+  ctx.stroke();
+}
+
+async function openCamera() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  video.className = canvas.className = facing === "user" ? "mirror" : "";
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  if (phase === "countdown") {
+    $("msg").textContent = "Tayyorlaning: " + Math.ceil((until - now) / 1000);
+    if (now >= until) { phase = "play"; until = now + 60000; counter = newCounter(); }
+  }
+  if (phase === "play") {
+    $("time").textContent = Math.max(0, Math.ceil((until - now) / 1000));
+    if (now >= until) {
+      phase = "idle"; $("start").disabled = false;
+      $("msg").textContent = "Vaqt tugadi! Natija: " + counter.count;
+    }
+  }
+  if (!video.videoWidth || video.currentTime === lastTime) return;
+  lastTime = video.currentTime;
+  if (canvas.width !== video.videoWidth) { canvas.width = video.videoWidth; canvas.height = video.videoHeight; }
+  const lm = landmarker.detectForVideo(video, now).landmarks[0];
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const p = lm && pick(lm);
+  if (p) draw(p);
+  if (phase === "play") {
+    $("msg").textContent = p ? update(counter, p) : "Butun tanangiz ko'rinmayapti";
+    $("count").textContent = counter.count;
+  }
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try {
+    if (!landmarker) {
+      $("msg").textContent = "Skaner yuklanmoqda...";
+      const { FilesetResolver, PoseLandmarker } = await import(BASE + "/vision_bundle.mjs");
+      const files = await FilesetResolver.forVisionTasks(BASE + "/wasm");
+      const model = await PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: MODEL }, runningMode: "VIDEO" });
+      await openCamera();
+      landmarker = model;
+      loop();
+    }
+    navigator.wakeLock?.request("screen").catch(() => {});
+    $("count").textContent = 0; $("time").textContent = 60;
+    phase = "countdown"; until = performance.now() + 10000;
+  } catch (e) {
+    $("msg").textContent = "Xato: " + e.message + ". Internet va kamera ruxsatini tekshiring.";
+    $("start").disabled = false;
+  }
+};
+$("flip").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  if (stream) await openCamera().catch(e => $("msg").textContent = "Xato: " + e.message);
+};
+</script>
+</body>
+</html>
